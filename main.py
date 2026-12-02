@@ -151,12 +151,55 @@ def _get_vxn() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 NASDAQ_NDX_URL = "https://api.nasdaq.com/api/quote/NDX/historical"
+NASDAQ_NDX_INFO_URL = "https://api.nasdaq.com/api/quote/NDX/info"  # 实时价格（无 T+1 延迟）
 FRED_NDX_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=NASDAQ100"
 
 
 def _parse_nasdaq_price(raw: str) -> float:
     """解析 NASDAQ API 价格字符串，如 '$25,028.98' → 25028.98"""
     return float(raw.replace("$", "").replace(",", ""))
+
+
+def _fetch_ndx_realtime() -> dict | None:
+    """
+    从 NASDAQ info API 获取最新价格（可能是当日盘中价或前一交易日收盘价）。
+    返回 {"date": "YYYY-MM-DD", "close": float}，失败返回 None。
+    此端点无 T+1 延迟，用于弥补 historical API 的滞后。
+    """
+    try:
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Referer": "https://www.nasdaq.com/",
+        }
+        resp = httpx.get(
+            NASDAQ_NDX_INFO_URL,
+            params={"assetclass": "index"},
+            headers=headers,
+            timeout=15.0,
+            follow_redirects=True,
+        )
+        resp.raise_for_status()
+
+        primary = resp.json().get("data", {}).get("primaryData", {})
+        price_str = primary.get("lastSalePrice", "")
+        date_str = primary.get("lastTradeTimestamp", "")
+
+        if not price_str or not date_str:
+            logger.warning("NASDAQ info API 返回空价格或日期")
+            return None
+
+        price = _parse_nasdaq_price(price_str)
+        if price <= 0:
+            return None
+
+        # 日期格式: "Dec 1, 2026"
+        dt = datetime.strptime(date_str, "%b %d, %Y")
+        return {"date": dt.strftime("%Y-%m-%d"), "close": round(price, 2)}
+
+    except Exception as e:
+        logger.warning(f"NASDAQ 实时价格获取失败（降级到历史数据）: {e}")
+        return None
 
 
 def _fetch_ndx_nasdaq() -> list[dict]:
@@ -216,6 +259,26 @@ def _fetch_ndx_nasdaq() -> list[dict]:
     # 按日期升序排列（NASDAQ API 返回降序）
     records.sort(key=lambda r: r["date"])
 
+    # 合并实时价格（info API 无 T+1 延迟，可弥补 historical API 的滞后）
+    try:
+        realtime = _fetch_ndx_realtime()
+        if realtime and realtime["close"] > 0:
+            latest_hist_date = records[-1]["date"] if records else ""
+            if realtime["date"] > latest_hist_date:
+                records.append({
+                    "date": realtime["date"],
+                    "close": realtime["close"],
+                    "open": None,
+                    "high": None,
+                    "low": None,
+                })
+                logger.info(
+                    f"NDX 实时价格已合并: {realtime['date']} = {realtime['close']}"
+                    f"（历史最新: {latest_hist_date}）"
+                )
+    except Exception as e:
+        logger.warning(f"NDX 实时价格合并失败: {e}")
+
     logger.info(f"NDX 数据获取成功(NASDAQ): {len(records)} 条记录 ({records[0]['date']} ~ {records[-1]['date']})")
     return records
 
@@ -265,7 +328,7 @@ def _fetch_ndx() -> list[dict]:
     """
     try:
         records = _fetch_ndx_nasdaq()
-        _cache["ndx"]["source"] = "NASDAQ"
+        _cache["ndx"]["source"] = "NASDAQ (实时)"
         return records
     except Exception as e:
         logger.warning(f"NASDAQ API 获取失败，降级到 FRED: {e}")
