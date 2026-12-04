@@ -494,9 +494,20 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
         else:
             in_cooldown = False
 
-    # ── 确定当前在第三档还是其他档 ──
-    # 需要追踪当前档位：从 cooldown state 里读上一次判断的档位
-    current_tier = cooldown_state.get("current_tier", "tier2")
+    # ── 确定当前档位 ──
+    # 优先从持久化状态读取；若文件丢失（如 Render 重新部署），从数据推断
+    current_tier = cooldown_state.get("current_tier")
+    if not current_tier:
+        # 状态文件丢失，根据当前数据推断档位
+        if drawdown_abs >= TIER1_ENTRY_DRAWDOWN:
+            current_tier = "tier1"
+            logger.warning("cooldown_state.json 丢失，根据回撤 %.2f%% 推断当前为第一档", drawdown_abs)
+        elif vxn_below_25_days >= TIER3_ENTRY_DAYS and drawdown_abs <= TIER3_ENTRY_DRAWDOWN:
+            current_tier = "tier3"
+            logger.warning("cooldown_state.json 丢失，根据 VXN/回撤 推断当前为第三档")
+        else:
+            current_tier = "tier2"
+            logger.warning("cooldown_state.json 丢失，推断当前为第二档")
 
     # ── 第三档判断（不受冷静期影响） ──
     if vxn_below_25_days >= TIER3_ENTRY_DAYS and drawdown_abs <= TIER3_ENTRY_DRAWDOWN:
