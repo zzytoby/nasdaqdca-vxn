@@ -583,6 +583,16 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
             current_tier = "tier2"
             logger.warning("cooldown_state.json 丢失，推断当前为第二档")
 
+    # ── 推断完成后，重新计算冷静期状态 ──
+    # （如果推断过程中设置了 last_tier1_exit_date，需要基于它重新算 in_cooldown）
+    if cooldown_state.get("last_tier1_exit_date"):
+        exit_date = cooldown_state["last_tier1_exit_date"]
+        trading_days_after_exit = [
+            r for r in ndx_records if r["date"] > exit_date
+        ]
+        trading_days_since_exit = len(trading_days_after_exit)
+        in_cooldown = trading_days_since_exit < COOLDOWN_DAYS
+
     # ── 第三档判断（不受冷静期影响） ──
     if vxn_below_25_days >= TIER3_ENTRY_DAYS and drawdown_abs <= TIER3_ENTRY_DRAWDOWN:
         # 检查是否应该从第三档退出
@@ -624,8 +634,43 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
                 cooldown_state["in_cooldown"] = True
                 _save_cooldown_state(cooldown_state)
             else:
-                tier = "tier1"
-                reason = f"维持第一档（退出条件未满足：回撤 {drawdown_abs}% > {TIER1_EXIT_DRAWDOWN}%，VXN≤30 连续 {vxn_below_30_days}/{TIER1_EXIT_VXN_DAYS} 天）"
+                # 当前数据不满足退出条件，但需检查休眠期间是否错过了 VXN 退出
+                # （Render 免费实例休眠后，cooldown_state.json 可能丢失或过期）
+                hibernation_exit = _detect_recent_tier1_exit_from_vxn(vxn_records)
+                stored_exit = cooldown_state.get("last_tier1_exit_date")
+
+                if hibernation_exit and (not stored_exit or hibernation_exit > stored_exit):
+                    # 休眠期间发生了 VXN 退出，但未被记录
+                    ndx_after = [r for r in ndx_records if r["date"] > hibernation_exit]
+                    days_since = len(ndx_after)
+
+                    if days_since < COOLDOWN_DAYS:
+                        tier = "tier2"
+                        reason = (
+                            f"检测到休眠期间 VXN 退出（{hibernation_exit}，VXN≤30 连续 {TIER1_EXIT_VXN_DAYS} 天），"
+                            f"至今 {days_since}/{COOLDOWN_DAYS} 个交易日，仍在冷静期内"
+                        )
+                        cooldown_state["last_tier1_exit_date"] = hibernation_exit
+                        cooldown_state["in_cooldown"] = True
+                        logger.warning(
+                            "休眠退出检测：%s VXN 退出，至今 %d 个交易日 < %d 天冷静期 → 第二档（冷静期）",
+                            hibernation_exit, days_since, COOLDOWN_DAYS
+                        )
+                    else:
+                        tier = "tier1"
+                        reason = (
+                            f"检测到休眠期间 VXN 退出（{hibernation_exit}），"
+                            f"至今 {days_since} 个交易日 ≥ {COOLDOWN_DAYS} 天冷静期，正常再入第一档"
+                        )
+                        cooldown_state["last_tier1_exit_date"] = hibernation_exit
+                        logger.warning(
+                            "休眠退出检测：%s VXN 退出，至今 %d 个交易日 ≥ %d 天冷静期 → 第一档（正常再入）",
+                            hibernation_exit, days_since, COOLDOWN_DAYS
+                        )
+                    _save_cooldown_state(cooldown_state)
+                else:
+                    tier = "tier1"
+                    reason = f"维持第一档（退出条件未满足：回撤 {drawdown_abs}% > {TIER1_EXIT_DRAWDOWN}%，VXN≤30 连续 {vxn_below_30_days}/{TIER1_EXIT_VXN_DAYS} 天）"
 
         else:
             # 当前不在第一档 → 检查是否应该进入第一档
