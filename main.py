@@ -449,6 +449,54 @@ def _save_cooldown_state(state: dict):
         logger.error(f"保存冷静期状态失败: {e}")
 
 
+def _detect_recent_tier1_exit_from_vxn(vxn_records: list[dict]) -> str | None:
+    """
+    从 VXN 数据中检测最近的第一档退出（路径 B：VXN ≤ 30 连续 3 天）。
+    
+    当 cooldown_state.json 丢失时，用此函数从历史 VXN 数据推断：
+    是否在最近发生过"VXN ≤ 30 连续 3 天"的退出事件。
+    
+    算法：从最新记录往回扫描，找到 VXN ≤ 30 的最长连续段。
+    退出日期 = 该连续段中最新的一天（即退出确认日）。
+    必须满足：退出日之后有 VXN > 30 的记录（确认退出后恐慌回升）。
+    
+    Returns:
+        退出日期（YYYY-MM-DD）如果检测到，否则 None
+    """
+    if len(vxn_records) < 4:
+        return None
+    
+    # 从最新往前找连续 ≤ 30 的天数，同时记录该段中最新一天的索引
+    streak_newest_idx = None
+    consecutive = 0
+    
+    for i in range(len(vxn_records) - 1, -1, -1):
+        if vxn_records[i]["close"] <= TIER1_EXIT_VXN:
+            consecutive += 1
+            if streak_newest_idx is None:
+                streak_newest_idx = i  # 连续段中最新的一天
+            if consecutive >= TIER1_EXIT_VXN_DAYS:
+                break
+        else:
+            if streak_newest_idx is not None:
+                # 之前已找到一段连续 ≤30，现在遇到 >30 → 确认退出后回升
+                break
+            consecutive = 0
+    
+    if consecutive < TIER1_EXIT_VXN_DAYS or streak_newest_idx is None:
+        return None
+    
+    exit_date = vxn_records[streak_newest_idx]["date"]
+    
+    # 验证：退出日之后必须有 VXN > 30（否则可能还在 ≤30 区间内，不算退出）
+    has_risen = any(
+        r["date"] > exit_date and r["close"] > TIER1_EXIT_VXN
+        for r in vxn_records
+    )
+    
+    return exit_date if has_risen else None
+
+
 # ---------------------------------------------------------------------------
 # Tier determination (v4.0)
 # ---------------------------------------------------------------------------
@@ -498,10 +546,36 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
     # 优先从持久化状态读取；若文件丢失（如 Render 重新部署），从数据推断
     current_tier = cooldown_state.get("current_tier")
     if not current_tier:
-        # 状态文件丢失，根据当前数据推断档位
+        # 状态文件丢失，根据当前数据 + VXN 退出模式推断档位
         if drawdown_abs >= TIER1_ENTRY_DRAWDOWN:
-            current_tier = "tier1"
-            logger.warning("cooldown_state.json 丢失，根据回撤 %.2f%% 推断当前为第一档", drawdown_abs)
+            # 回撤 ≥ 10%，大概率是第一档。但需要检查是否最近退出过
+            recent_exit_date = _detect_recent_tier1_exit_from_vxn(vxn_records)
+            if recent_exit_date:
+                # 从 NDX 数据计算退出后经过了多少个交易日
+                ndx_after_exit = [r for r in ndx_records if r["date"] > recent_exit_date]
+                trading_days = len(ndx_after_exit)
+                if trading_days < COOLDOWN_DAYS:
+                    # 还在冷静期内 → 第二档
+                    current_tier = "tier2"
+                    cooldown_state["last_tier1_exit_date"] = recent_exit_date
+                    cooldown_state["in_cooldown"] = True
+                    logger.warning(
+                        "cooldown_state.json 丢失，从 VXN 模式推断：%s 退出第一档（VXN≤30 连续%d天），"
+                        "至今 %d 个交易日 < %d 天冷静期 → 第二档（冷静期）",
+                        recent_exit_date, TIER1_EXIT_VXN_DAYS, trading_days, COOLDOWN_DAYS
+                    )
+                else:
+                    # 冷静期已过，正常回到第一档
+                    current_tier = "tier1"
+                    cooldown_state["last_tier1_exit_date"] = recent_exit_date
+                    logger.warning(
+                        "cooldown_state.json 丢失，从 VXN 模式推断：%s 退出第一档，"
+                        "至今 %d 个交易日 ≥ %d 天冷静期 → 第一档（再入）",
+                        recent_exit_date, trading_days, COOLDOWN_DAYS
+                    )
+            else:
+                current_tier = "tier1"
+                logger.warning("cooldown_state.json 丢失，根据回撤 %.2f%% 推断当前为第一档", drawdown_abs)
         elif vxn_below_25_days >= TIER3_ENTRY_DAYS and drawdown_abs <= TIER3_ENTRY_DRAWDOWN:
             current_tier = "tier3"
             logger.warning("cooldown_state.json 丢失，根据 VXN/回撤 推断当前为第三档")
