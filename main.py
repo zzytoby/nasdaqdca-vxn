@@ -694,6 +694,13 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
                     tier = "tier2"
                     reason = f"回撤 {drawdown_abs}% < {TIER1_ENTRY_DRAWDOWN}%，维持第二档"
 
+    # ── 重新计算冷静期状态（休眠检测 / 推断逻辑可能已更新 last_tier1_exit_date）──
+    if cooldown_state.get("last_tier1_exit_date"):
+        exit_d = cooldown_state["last_tier1_exit_date"]
+        days_after = [r for r in ndx_records if r["date"] > exit_d]
+        trading_days_since_exit = len(days_after)
+        in_cooldown = trading_days_since_exit < COOLDOWN_DAYS
+
     # ── 持久化当前状态 ──
     cooldown_state["current_tier"] = tier
     cooldown_state["in_cooldown"] = in_cooldown
