@@ -1,11 +1,12 @@
 """
-Nasdaq-100 DCA Discipline - VXN + NDX Data Proxy Backend
-=========================================================
+Nasdaq-100 DCA Discipline - VXN + NDX + Forward PE Data Proxy Backend
+====================================================================
 数据源：
   VXN: CBOE 官方  https://cdn.cboe.com/api/global/us_indices/daily_prices/VXN_History.csv
   NDX: NASDAQ 官方 API（优先） / FRED NASDAQ100（降级） (用于计算回撤)
+  Forward PE: History of Market  https://historyofmarket.com/api/ndx/forward-pe.json
 
-规则版本：v4.2 (2026-11-21)
+规则版本：v5.0 (2026-12-11)
 
 Endpoints:
   GET /health              — 健康检查
@@ -13,7 +14,8 @@ Endpoints:
   GET /vxn/history?days=N  — 历史 VXN 收盘数据
   GET /vxn/range?from=YYYY-MM-DD&to=YYYY-MM-DD
   GET /vxn/drawdown        — 当前回撤数据（52周滚动最高点）
-  GET /vxn/tier            — 当前档位判断 + 判断依据
+  GET /vxn/tier            — 当前档位判断 + 判断依据（含 Forward PE 估值）
+  GET /vxn/forward-pe      — 最新 Forward PE + 10年历史分位数
 """
 
 from datetime import datetime, timedelta, date
@@ -33,8 +35,8 @@ from fastapi.middleware.cors import CORSMiddleware
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="NasdaqDCA VXN + Tier Proxy",
-    description="VXN data + NDX drawdown + tier determination for Nasdaq-100 DCA discipline",
-    version="4.2.0",
+    description="VXN data + NDX drawdown + Forward PE + tier determination for Nasdaq-100 DCA discipline",
+    version="5.0.0",
 )
 
 app.add_middleware(
@@ -54,6 +56,7 @@ VXN_SYMBOL = "^VXN"
 NDX_SYMBOL = "^NDX"
 
 CBOE_VXN_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VXN_History.csv"
+FORWARD_PE_URL = "https://historyofmarket.com/api/ndx/forward-pe.json"
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -62,31 +65,34 @@ USER_AGENT = (
 
 # 缓存 TTL
 CACHE_TTL = 600  # 10 分钟
+FORWARD_PE_CACHE_TTL = 3600  # 1 小时（Forward PE 每周更新）
 
 # 冷静期状态文件路径
 COOLDOWN_STATE_FILE = os.path.join(os.path.dirname(__file__), "cooldown_state.json")
 
 # ---------------------------------------------------------------------------
-# Tier v4.0 规则常量
+# Tier v5.0 规则常量
 # ---------------------------------------------------------------------------
 # 第一档进入
-TIER1_ENTRY_DRAWDOWN = 10.0         # 回撤 ≥ 10%
+TIER1_ENTRY_DRAWDOWN = 19.0         # 回撤 ≥ 19%（正常门槛）
 # 第一档退出
-TIER1_EXIT_DRAWDOWN = 5.0           # 路径 A: 回撤 ≤ 5%
-TIER1_EXIT_VXN = 30.0               # 路径 B: VXN ≤ 30
+TIER1_EXIT_DRAWDOWN = 5.0           # 路径 A: 回撤 ≤ 5%（回撤恢复至 5% 以内）
+TIER1_EXIT_VXN = 25.0               # 路径 B: VXN ≤ 25
 TIER1_EXIT_VXN_DAYS = 3             # 路径 B: 连续 3 天
 # 冷静期
 COOLDOWN_DAYS = 5                   # 退出后 5 个交易日
 # 短期再入
-REENTRY_WINDOW_DAYS = 20            # 20 个交易日内
-REENTRY_DRAWDOWN_HIGHER = 12.0      # 门槛提高到 12%
+REENTRY_WINDOW_DAYS = 20            # 冷静期结束后 20 个交易日内
+REENTRY_DRAWDOWN_HIGHER = 21.0      # 门槛提高到 21%
 # 第三档
 TIER3_ENTRY_VXN = 25.0              # VXN < 25 连续 3 天
 TIER3_ENTRY_DAYS = 3
-TIER3_ENTRY_DRAWDOWN = 3.0          # 回撤 ≤ 3% 才触发（高位+低波动才防御）
+TIER3_ENTRY_DRAWDOWN = 3.0          # 回撤 ≤ 3%
+TIER3_ENTRY_PE_PERCENTILE = 80.0    # Forward PE > 80% 分位数（进入）
+TIER3_EXIT_PE_PERCENTILE = 75.0     # Forward PE ≤ 75% 分位数（退出）
 TIER3_EXIT_VXN = 27.0               # VXN > 27 连续 3 天
 TIER3_EXIT_DAYS = 3
-TIER3_EXIT_DRAWDOWN = 5.0           # 回撤 > 5% 退出（价格已回调，恢复定投）
+TIER3_EXIT_DRAWDOWN = 5.0           # 回撤 > 5%
 
 # ---------------------------------------------------------------------------
 # Cache
@@ -94,14 +100,15 @@ TIER3_EXIT_DRAWDOWN = 5.0           # 回撤 > 5% 退出（价格已回调，恢
 _cache: dict = {
     "vxn": {"data": None, "ts": None},
     "ndx": {"data": None, "ts": None, "source": None},
+    "forward_pe": {"data": None, "ts": None},
 }
 
 
-def _is_stale(cache_key: str) -> bool:
+def _is_stale(cache_key: str, ttl: int = CACHE_TTL) -> bool:
     entry = _cache[cache_key]
     if entry["data"] is None or entry["ts"] is None:
         return True
-    return (datetime.utcnow() - entry["ts"]).total_seconds() > CACHE_TTL
+    return (datetime.utcnow() - entry["ts"]).total_seconds() > ttl
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +158,7 @@ def _get_vxn() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 NASDAQ_NDX_URL = "https://api.nasdaq.com/api/quote/NDX/historical"
-NASDAQ_NDX_INFO_URL = "https://api.nasdaq.com/api/quote/NDX/info"  # 实时价格（无 T+1 延迟）
+NASDAQ_NDX_INFO_URL = "https://api.nasdaq.com/api/quote/NDX/info"
 FRED_NDX_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=NASDAQ100"
 
 
@@ -161,11 +168,7 @@ def _parse_nasdaq_price(raw: str) -> float:
 
 
 def _fetch_ndx_realtime() -> dict | None:
-    """
-    从 NASDAQ info API 获取最新价格（可能是当日盘中价或前一交易日收盘价）。
-    返回 {"date": "YYYY-MM-DD", "close": float}，失败返回 None。
-    此端点无 T+1 延迟，用于弥补 historical API 的滞后。
-    """
+    """从 NASDAQ info API 获取最新价格。"""
     try:
         headers = {
             "User-Agent": USER_AGENT,
@@ -193,7 +196,6 @@ def _fetch_ndx_realtime() -> dict | None:
         if price <= 0:
             return None
 
-        # 日期格式: "Dec 1, 2026"
         dt = datetime.strptime(date_str, "%b %d, %Y")
         return {"date": dt.strftime("%Y-%m-%d"), "close": round(price, 2)}
 
@@ -203,17 +205,14 @@ def _fetch_ndx_realtime() -> dict | None:
 
 
 def _fetch_ndx_nasdaq() -> list[dict]:
-    """
-    从 NASDAQ 官方 API 拉取 NDX 最近 2 年日线数据。
-    返回记录列表（日期升序），每项含 date / close / open / high / low。
-    """
+    """从 NASDAQ 官方 API 拉取 NDX 最近 2 年日线数据。"""
     today = date.today()
     two_years_ago = today - timedelta(days=730)
 
     params = {
         "assetclass": "index",
         "fromdate": two_years_ago.strftime("%Y-%m-%d"),
-        "limit": 520,  # ~2 年交易日
+        "limit": 520,
         "todate": today.strftime("%Y-%m-%d"),
     }
     headers = {
@@ -240,7 +239,6 @@ def _fetch_ndx_nasdaq() -> list[dict]:
             close = _parse_nasdaq_price(row["close"])
             if close <= 0:
                 continue
-            # NASDAQ API 日期格式: "MM/DD/YYYY"
             dt = datetime.strptime(row["date"], "%m/%d/%Y")
             records.append({
                 "date": dt.strftime("%Y-%m-%d"),
@@ -256,10 +254,9 @@ def _fetch_ndx_nasdaq() -> list[dict]:
     if not records:
         raise HTTPException(status_code=502, detail="NASDAQ NDX 数据解析后为空")
 
-    # 按日期升序排列（NASDAQ API 返回降序）
     records.sort(key=lambda r: r["date"])
 
-    # 合并实时价格（info API 无 T+1 延迟，可弥补 historical API 的滞后）
+    # 合并实时价格
     try:
         realtime = _fetch_ndx_realtime()
         if realtime and realtime["close"] > 0:
@@ -272,10 +269,7 @@ def _fetch_ndx_nasdaq() -> list[dict]:
                     "high": None,
                     "low": None,
                 })
-                logger.info(
-                    f"NDX 实时价格已合并: {realtime['date']} = {realtime['close']}"
-                    f"（历史最新: {latest_hist_date}）"
-                )
+                logger.info(f"NDX 实时价格已合并: {realtime['date']} = {realtime['close']}")
     except Exception as e:
         logger.warning(f"NDX 实时价格合并失败: {e}")
 
@@ -284,12 +278,7 @@ def _fetch_ndx_nasdaq() -> list[dict]:
 
 
 def _fetch_ndx_fred() -> list[dict]:
-    """
-    从 FRED (圣路易斯联储) 拉取 NASDAQ100 历史数据作为降级方案。
-    FRED 是政府机构数据源，无反爬、数据中心 IP 稳定可访问。
-    CSV 格式: observation_date,NASDAQ100
-    注意：FRED 数据通常滞后 1 个交易日。
-    """
+    """从 FRED 拉取 NASDAQ100 历史数据作为降级方案。"""
     headers = {"User-Agent": USER_AGENT, "Accept": "text/csv,*/*"}
     logger.info("从 FRED 获取 NASDAQ100 数据（降级方案）...")
     resp = httpx.get(FRED_NDX_URL, headers=headers, timeout=30.0, follow_redirects=True)
@@ -322,10 +311,7 @@ def _fetch_ndx_fred() -> list[dict]:
 
 
 def _fetch_ndx() -> list[dict]:
-    """
-    获取 NDX 日线数据：优先 NASDAQ 官方（最新），失败自动降级 FRED（稳定）。
-    返回记录列表（日期升序）。
-    """
+    """获取 NDX 日线数据：优先 NASDAQ 官方，失败降级 FRED。"""
     try:
         records = _fetch_ndx_nasdaq()
         _cache["ndx"]["source"] = "NASDAQ (实时)"
@@ -351,22 +337,138 @@ def _get_ndx() -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Forward PE data (History of Market)
+# ---------------------------------------------------------------------------
+
+def _fetch_forward_pe() -> dict:
+    """
+    从 History of Market 获取 Nasdaq-100 Forward PE 数据。
+    返回:
+      - current_forward_pe: 最新 Forward PE 值
+      - current_forward_pe_date: 数据日期
+      - current_forward_pe_source: 数据来源
+      - history: 历史 Forward PE 记录列表 [{date, value}, ...]
+      - percentile_10y: 10 年历史分位数
+      - data_available: 数据是否可用
+      - history_years: 历史数据覆盖年数
+    """
+    try:
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        resp = httpx.get(FORWARD_PE_URL, headers=headers, timeout=30.0, follow_redirects=True)
+        resp.raise_for_status()
+        data = resp.json()
+
+        # 获取最新 Forward PE（优先 forwardOwn，其次 current.forwardOwn）
+        current_fp = data.get("current", {})
+        forward_own_val = current_fp.get("forwardOwn")
+        forward_hist_val = current_fp.get("forward")
+
+        # forward 历史数组
+        forward_history = data.get("forward", [])
+        if not forward_history or len(forward_history) < 100:
+            return {
+                "current_forward_pe": forward_own_val,
+                "current_forward_pe_date": data.get("updated"),
+                "current_forward_pe_source": "History of Market (forwardOwn)",
+                "history": [],
+                "percentile_10y": None,
+                "data_available": False,
+                "error": "历史数据不足，无法计算 10 年分位数",
+                "history_years": 0,
+            }
+
+        # 使用 forwardOwn 作为最新值（如果有），否则用 forward 最新值
+        if forward_own_val is not None and forward_own_val > 0:
+            latest_pe = forward_own_val
+            latest_date = data.get("updated", "unknown")
+            source_note = "History of Market (forwardOwn)"
+        elif forward_hist_val is not None and forward_hist_val > 0:
+            latest_pe = forward_hist_val
+            latest_date = forward_history[-1]["date"] if forward_history else "unknown"
+            source_note = "History of Market (forward)"
+        else:
+            return {
+                "current_forward_pe": None,
+                "current_forward_pe_date": None,
+                "current_forward_pe_source": "History of Market",
+                "history": [],
+                "percentile_10y": None,
+                "data_available": False,
+                "error": "无法获取最新 Forward PE 值",
+                "history_years": len(forward_history) // 52,
+            }
+
+        # 计算 10 年滚动历史分位数
+        # 使用 forward 数组（有完整 25 年历史），计算滚动 10 年窗口
+        now = datetime.utcnow().date()
+        ten_years_ago = now - timedelta(days=365 * 10)
+
+        # 筛选 10 年内的数据
+        window = [r for r in forward_history if r["date"] >= ten_years_ago.isoformat()]
+        if len(window) < 100:
+            return {
+                "current_forward_pe": latest_pe,
+                "current_forward_pe_date": latest_date,
+                "current_forward_pe_source": source_note,
+                "history": window,
+                "percentile_10y": None,
+                "data_available": True,
+                "error": f"10 年窗口内仅 {len(window)} 条数据，不足以计算可靠分位数",
+                "history_years": round(len(window) / 52, 1),
+            }
+
+        # 经验分布百分位数：当前 PE 在历史样本中排第几
+        hist_values = [r["value"] for r in window]
+        hist_values.sort()
+
+        # 百分位数 = (小于当前值的样本数) / 总样本数 * 100
+        count_below = sum(1 for v in hist_values if v < latest_pe)
+        percentile = (count_below / len(hist_values)) * 100
+
+        return {
+            "current_forward_pe": latest_pe,
+            "current_forward_pe_date": latest_date,
+            "current_forward_pe_source": source_note,
+            "history": window,
+            "percentile_10y": round(percentile, 2),
+            "data_available": True,
+            "error": None,
+            "history_years": round(len(window) / 52, 1),
+            "history_sample_count": len(window),
+            "history_range": f"{window[0]['date']} ~ {window[-1]['date']}",
+        }
+
+    except Exception as e:
+        logger.error(f"Forward PE 数据获取失败: {e}")
+        return {
+            "current_forward_pe": None,
+            "current_forward_pe_date": None,
+            "current_forward_pe_source": "History of Market",
+            "history": [],
+            "percentile_10y": None,
+            "data_available": False,
+            "error": f"数据源访问失败: {str(e)}",
+            "history_years": 0,
+        }
+
+
+def _get_forward_pe() -> dict:
+    if _is_stale("forward_pe", FORWARD_PE_CACHE_TTL):
+        logger.info("Forward PE 缓存过期，重新获取...")
+        _cache["forward_pe"]["data"] = _fetch_forward_pe()
+        _cache["forward_pe"]["ts"] = datetime.utcnow()
+    return _cache["forward_pe"]["data"]
+
+
+# ---------------------------------------------------------------------------
 # Drawdown calculation
 # ---------------------------------------------------------------------------
 
 def _calculate_drawdown(ndx_records: list[dict]) -> dict:
-    """
-    计算滚动 52 周（365 天）回撤。
-    返回:
-      - current_price: 最新收盘价
-      - high_52w: 52 周最高收盘价
-      - high_52w_date: 最高点日期
-      - drawdown_pct: 回撤百分比（正数表示下跌）
-    """
+    """计算滚动 52 周（365 天）回撤。"""
     today = date.today()
     cutoff = today - timedelta(days=365)
 
-    # 筛选 52 周内的数据
     window = [r for r in ndx_records if r["date"] >= cutoff.isoformat()]
     if not window:
         raise HTTPException(status_code=502, detail="52 周窗口内无 NDX 数据")
@@ -381,30 +483,14 @@ def _calculate_drawdown(ndx_records: list[dict]) -> dict:
         "current_date": current["date"],
         "high_52w": high_record["close"],
         "high_52w_date": high_record["date"],
-        "drawdown_pct": round(drawdown, 2),  # 负数 = 下跌
+        "drawdown_pct": round(drawdown, 2),   # 负数 = 下跌
         "drawdown_abs": round(abs(drawdown), 2),  # 正数绝对值
     }
 
 
 # ---------------------------------------------------------------------------
-# Consecutive days helper
+# Consecutive days helpers
 # ---------------------------------------------------------------------------
-
-def _consecutive_above(records: list[dict], threshold: float, days: int) -> bool:
-    """检查最近 N 天是否连续高于阈值"""
-    if len(records) < days:
-        return False
-    recent = records[-days:]
-    return all(r["close"] > threshold for r in recent)
-
-
-def _consecutive_below(records: list[dict], threshold: float, days: int) -> bool:
-    """检查最近 N 天是否连续低于阈值"""
-    if len(records) < days:
-        return False
-    recent = records[-days:]
-    return all(r["close"] < threshold for r in recent)
-
 
 def _count_consecutive_below(records: list[dict], threshold: float) -> int:
     """从最新一天往回数，连续低于阈值的交易天数"""
@@ -417,18 +503,32 @@ def _count_consecutive_below(records: list[dict], threshold: float) -> int:
     return count
 
 
+def _count_consecutive_above(records: list[dict], threshold: float) -> int:
+    """从最新一天往回数，连续高于阈值的交易天数"""
+    count = 0
+    for r in reversed(records):
+        if r["close"] > threshold:
+            count += 1
+        else:
+            break
+    return count
+
+
 # ---------------------------------------------------------------------------
 # Cooldown state persistence
 # ---------------------------------------------------------------------------
 
 def _load_cooldown_state() -> dict:
-    """加载冷静期状态"""
+    """加载冷静期状态（v5.0 扩展：增加 tier3 state 持久化）"""
     default = {
         "in_cooldown": False,
-        "cooldown_start_date": None,    # 冷静期开始的日期
-        "cooldown_start_trading_day": 0, # 冷静期开始时的交易天数计数
-        "last_tier1_exit_date": None,    # 上次退出第一档的日期
+        "cooldown_start_date": None,
+        "cooldown_start_trading_day": 0,
+        "last_tier1_exit_date": None,
         "last_tier1_exit_trading_day": 0,
+        # v5.0 新增：第三档状态持久化
+        "in_tier3": False,
+        "tier3_entry_date": None,
     }
     try:
         if os.path.exists(COOLDOWN_STATE_FILE):
@@ -451,140 +551,120 @@ def _save_cooldown_state(state: dict):
 
 def _detect_recent_tier1_exit_from_vxn(vxn_records: list[dict]) -> str | None:
     """
-    从 VXN 数据中检测最近的第一档退出（路径 B：VXN ≤ 30 连续 3 天）。
-    
-    当 cooldown_state.json 丢失时，用此函数从历史 VXN 数据推断：
-    是否在最近发生过"VXN ≤ 30 连续 3 天"的退出事件。
-    
-    算法：从最新记录往回扫描，找到 VXN ≤ 30 的最长连续段。
-    退出日期 = 该连续段中最新的一天（即退出确认日）。
-    必须满足：退出日之后有 VXN > 30 的记录（确认退出后恐慌回升）。
-    
-    Returns:
-        退出日期（YYYY-MM-DD）如果检测到，否则 None
+    从 VXN 数据中检测最近的第一档退出（路径 B：VXN ≤ 25 连续 3 天）。
+    用于 cooldown_state.json 丢失时恢复冷静期状态。
     """
     if len(vxn_records) < 4:
         return None
-    
-    # 从最新往前找连续 ≤ 30 的天数，同时记录该段中最新一天的索引
+
     streak_newest_idx = None
     consecutive = 0
-    
+
     for i in range(len(vxn_records) - 1, -1, -1):
         if vxn_records[i]["close"] <= TIER1_EXIT_VXN:
             consecutive += 1
             if streak_newest_idx is None:
-                streak_newest_idx = i  # 连续段中最新的一天
+                streak_newest_idx = i
             if consecutive >= TIER1_EXIT_VXN_DAYS:
                 break
         else:
             if streak_newest_idx is not None:
-                # 之前已找到一段连续 ≤30，现在遇到 >30 → 确认退出后回升
                 break
             consecutive = 0
-    
+
     if consecutive < TIER1_EXIT_VXN_DAYS or streak_newest_idx is None:
         return None
-    
+
     exit_date = vxn_records[streak_newest_idx]["date"]
-    
-    # 验证：退出日之后必须有 VXN > 30（否则可能还在 ≤30 区间内，不算退出）
+
     has_risen = any(
         r["date"] > exit_date and r["close"] > TIER1_EXIT_VXN
         for r in vxn_records
     )
-    
+
     return exit_date if has_risen else None
 
 
 # ---------------------------------------------------------------------------
-# Tier determination (v4.0)
+# Tier determination (v5.0)
 # ---------------------------------------------------------------------------
 
 def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
     """
-    根据 v4.0 规则判断当前档位。
-    返回完整判断结果，包含所有依据。
+    根据 v5.0 规则判断当前档位。
+    
+    v5.0 主要变更：
+    - 第一档进入门槛：19%（正常）/ 21%（短期再入）
+    - 第一档退出 B：VXN ≤ 25 连续 3 天
+    - 冷静期 + 再入窗口逻辑强化
+    - 第三档新增 Forward PE 条件（>80% 分位数进入，≤75% 退出）
     """
     dd = _calculate_drawdown(ndx_records)
     latest_vxn = vxn_records[-1]["close"]
     latest_date = vxn_records[-1]["date"]
 
     cooldown_state = _load_cooldown_state()
+    forward_pe_data = _get_forward_pe()
 
     drawdown_abs = dd["drawdown_abs"]
 
-    # 统计 VXN 连续低于各阈值的天数
-    vxn_below_30_days = _count_consecutive_below(vxn_records, TIER1_EXIT_VXN)
+    # 统计 VXN 连续天数
     vxn_below_25_days = _count_consecutive_below(vxn_records, TIER3_ENTRY_VXN)
-    vxn_above_27_days = 0
-    # 从最新往回数连续 > 27 的天数
-    for r in reversed(vxn_records):
-        if r["close"] > TIER3_EXIT_VXN:
-            vxn_above_27_days += 1
-        else:
-            break
+    vxn_above_27_days = _count_consecutive_above(vxn_records, TIER3_EXIT_VXN)
+    vxn_below_25_exit_days = _count_consecutive_below(vxn_records, TIER1_EXIT_VXN)
+
+    # Forward PE 分位数
+    pe_percentile = forward_pe_data.get("percentile_10y")
+    pe_available = forward_pe_data.get("data_available", False)
 
     # ── 判断当前是否处于冷静期 ──
     in_cooldown = False
-    trading_days_since_exit = 999  # 默认很大
+    trading_days_since_exit = 999
 
     if cooldown_state["last_tier1_exit_date"]:
-        # 计算从退出日到最新日之间有多少个交易日的 NDX 数据
         exit_date = cooldown_state["last_tier1_exit_date"]
         trading_days_after_exit = [
             r for r in ndx_records if r["date"] > exit_date
         ]
         trading_days_since_exit = len(trading_days_after_exit)
+        in_cooldown = trading_days_since_exit < COOLDOWN_DAYS
 
-        if trading_days_since_exit < COOLDOWN_DAYS:
-            in_cooldown = True
-        else:
-            in_cooldown = False
-
-    # ── 确定当前档位 ──
-    # 优先从持久化状态读取；若文件丢失（如 Render 重新部署），从数据推断
+    # ── 推断当前档位（如果状态文件丢失）──
     current_tier = cooldown_state.get("current_tier")
     if not current_tier:
-        # 状态文件丢失，根据当前数据 + VXN 退出模式推断档位
         if drawdown_abs >= TIER1_ENTRY_DRAWDOWN:
-            # 回撤 ≥ 10%，大概率是第一档。但需要检查是否最近退出过
             recent_exit_date = _detect_recent_tier1_exit_from_vxn(vxn_records)
             if recent_exit_date:
-                # 从 NDX 数据计算退出后经过了多少个交易日
                 ndx_after_exit = [r for r in ndx_records if r["date"] > recent_exit_date]
                 trading_days = len(ndx_after_exit)
                 if trading_days < COOLDOWN_DAYS:
-                    # 还在冷静期内 → 第二档
                     current_tier = "tier2"
                     cooldown_state["last_tier1_exit_date"] = recent_exit_date
                     cooldown_state["in_cooldown"] = True
                     logger.warning(
-                        "cooldown_state.json 丢失，从 VXN 模式推断：%s 退出第一档（VXN≤30 连续%d天），"
-                        "至今 %d 个交易日 < %d 天冷静期 → 第二档（冷静期）",
+                        "cooldown_state.json 丢失，从 VXN 模式推断：%s 退出第一档（VXN≤25 连续%d天），"
+                        "至今 %d 个交易日 < %d 天冷静期 → 第二档",
                         recent_exit_date, TIER1_EXIT_VXN_DAYS, trading_days, COOLDOWN_DAYS
                     )
                 else:
-                    # 冷静期已过，正常回到第一档
                     current_tier = "tier1"
                     cooldown_state["last_tier1_exit_date"] = recent_exit_date
                     logger.warning(
                         "cooldown_state.json 丢失，从 VXN 模式推断：%s 退出第一档，"
-                        "至今 %d 个交易日 ≥ %d 天冷静期 → 第一档（再入）",
+                        "至今 %d 个交易日 ≥ %d 天冷静期 → 第一档",
                         recent_exit_date, trading_days, COOLDOWN_DAYS
                     )
             else:
                 current_tier = "tier1"
                 logger.warning("cooldown_state.json 丢失，根据回撤 %.2f%% 推断当前为第一档", drawdown_abs)
-        elif vxn_below_25_days >= TIER3_ENTRY_DAYS and drawdown_abs <= TIER3_ENTRY_DRAWDOWN:
+        elif _check_tier3_entry(vxn_records, drawdown_abs, pe_percentile, pe_available, forward_pe_data):
             current_tier = "tier3"
-            logger.warning("cooldown_state.json 丢失，根据 VXN/回撤 推断当前为第三档")
+            logger.warning("cooldown_state.json 丢失，根据 VXN/回撤/PE 推断当前为第三档")
         else:
             current_tier = "tier2"
             logger.warning("cooldown_state.json 丢失，推断当前为第二档")
 
-    # ── 推断完成后，重新计算冷静期状态 ──
-    # （如果推断过程中设置了 last_tier1_exit_date，需要基于它重新算 in_cooldown）
+    # 重新计算冷静期状态
     if cooldown_state.get("last_tier1_exit_date"):
         exit_date = cooldown_state["last_tier1_exit_date"]
         trading_days_after_exit = [
@@ -593,69 +673,95 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
         trading_days_since_exit = len(trading_days_after_exit)
         in_cooldown = trading_days_since_exit < COOLDOWN_DAYS
 
-    # ── 第三档判断（不受冷静期影响） ──
-    if vxn_below_25_days >= TIER3_ENTRY_DAYS and drawdown_abs <= TIER3_ENTRY_DRAWDOWN:
-        # 检查是否应该从第三档退出
-        if current_tier == "tier3":
-            if vxn_above_27_days >= TIER3_EXIT_DAYS:
-                tier = "tier2"
-                reason = f"VXN > 27 连续 {vxn_above_27_days} 天，退出第三档"
-            elif drawdown_abs > TIER3_EXIT_DRAWDOWN:
-                tier = "tier2"
-                reason = f"回撤 {drawdown_abs}% > {TIER3_EXIT_DRAWDOWN}%，退出第三档（价格已回调，恢复正常定投）"
-            else:
-                tier = "tier3"
-                reason = f"VXN < 25 连续 {vxn_below_25_days} 天且回撤 {drawdown_abs}% ≤ {TIER3_ENTRY_DRAWDOWN}%，维持第三档"
+    # ── 从持久化状态恢复第三档 ──
+    persistent_tier3 = cooldown_state.get("in_tier3", False)
+
+    # ═══════════════════════════════════════════
+    # 第三档判断（优先级：先判断第三档退出，再判断进入）
+    # ═══════════════════════════════════════════
+    tier3_active = current_tier == "tier3" or persistent_tier3
+    tier = None
+    reason = ""
+
+    if tier3_active:
+        # 当前在第三档 → 检查退出条件
+        exit_reason = None
+
+        # 路径 A: VXN > 27 连续 3 天
+        if vxn_above_27_days >= TIER3_EXIT_DAYS:
+            exit_reason = f"VXN > 27 连续 {vxn_above_27_days} 天，路径 A 退出第三档"
+
+        # 路径 B: 回撤 > 5%
+        elif drawdown_abs > TIER3_EXIT_DRAWDOWN:
+            exit_reason = f"回撤 {drawdown_abs}% > {TIER3_EXIT_DRAWDOWN}%，路径 B 退出第三档（价格已回调）"
+
+        # 路径 C: PE 分位数 ≤ 75%
+        elif pe_available and pe_percentile is not None and pe_percentile <= TIER3_EXIT_PE_PERCENTILE:
+            exit_reason = f"Forward PE 分位数 {pe_percentile}% ≤ {TIER3_EXIT_PE_PERCENTILE}%，路径 C 退出第三档（估值回落）"
+
+        if exit_reason:
+            tier = "tier2"
+            reason = exit_reason
+            cooldown_state["in_tier3"] = False
+            cooldown_state["tier3_entry_date"] = None
         else:
             tier = "tier3"
-            reason = f"VXN < 25 连续 {vxn_below_25_days} 天且回撤 {drawdown_abs}% ≤ {TIER3_ENTRY_DRAWDOWN}%，进入第三档"
-    elif vxn_below_25_days >= TIER3_ENTRY_DAYS and drawdown_abs > TIER3_ENTRY_DRAWDOWN:
-        # VXN 低但市场已有回调 → 正常定投，不错过低吸机会
-        tier = "tier2"
-        reason = f"VXN < 25 连续 {vxn_below_25_days} 天，但回撤 {drawdown_abs}% > {TIER3_ENTRY_DRAWDOWN}%，维持第二档（回调后低波动是买入机会）"
+            reason = f"维持第三档（VXN={latest_vxn:.1f}，回撤={drawdown_abs}%，PE分位数={pe_percentile}%）"
     else:
-        # 不在第三档条件 → 看第一档和第二档
+        # 当前不在第三档 → 检查进入条件
+        tier3_entry_ok = _check_tier3_entry(
+            vxn_records, drawdown_abs, pe_percentile, pe_available, forward_pe_data
+        )
 
-        # ── 第一档退出条件检查（如果当前在第一档） ──
+        if tier3_entry_ok:
+            tier = "tier3"
+            reason = (
+                f"进入第三档：VXN < 25 连续 {vxn_below_25_days} 天，"
+                f"回撤 {drawdown_abs}% ≤ {TIER3_ENTRY_DRAWDOWN}%，"
+                f"PE 分位数 {pe_percentile}% > {TIER3_ENTRY_PE_PERCENTILE}%"
+            )
+            cooldown_state["in_tier3"] = True
+            cooldown_state["tier3_entry_date"] = latest_date
+
+    # ═══════════════════════════════════════════
+    # 第一档/第二档判断（仅当第三档未生效时）
+    # ═══════════════════════════════════════════
+    if tier is None:
         if current_tier == "tier1":
-            # 路径 A: 回撤恢复
+            # 当前在第一档 → 检查退出条件
+            # 路径 A: 回撤恢复至 5% 以内
             if drawdown_abs <= TIER1_EXIT_DRAWDOWN:
                 tier = "tier2"
                 reason = f"回撤 {drawdown_abs}% ≤ {TIER1_EXIT_DRAWDOWN}%，路径 A 退出第一档"
-                # 记录退出时间，触发冷静期
                 cooldown_state["last_tier1_exit_date"] = latest_date
                 cooldown_state["in_cooldown"] = True
                 _save_cooldown_state(cooldown_state)
-            # 路径 B: VXN 回落
-            elif vxn_below_30_days >= TIER1_EXIT_VXN_DAYS:
+
+            # 路径 B: VXN ≤ 25 连续 3 天
+            elif vxn_below_25_exit_days >= TIER1_EXIT_VXN_DAYS:
                 tier = "tier2"
-                reason = f"VXN ≤ 30 连续 {vxn_below_30_days} 天，路径 B 退出第一档"
+                reason = f"VXN ≤ 25 连续 {vxn_below_25_exit_days} 天，路径 B 退出第一档"
                 cooldown_state["last_tier1_exit_date"] = latest_date
                 cooldown_state["in_cooldown"] = True
                 _save_cooldown_state(cooldown_state)
+
             else:
-                # 当前数据不满足退出条件，但需检查休眠期间是否错过了 VXN 退出
-                # （Render 免费实例休眠后，cooldown_state.json 可能丢失或过期）
+                # 检查休眠期间是否错过了退出
                 hibernation_exit = _detect_recent_tier1_exit_from_vxn(vxn_records)
                 stored_exit = cooldown_state.get("last_tier1_exit_date")
 
                 if hibernation_exit and (not stored_exit or hibernation_exit > stored_exit):
-                    # 休眠期间发生了 VXN 退出，但未被记录
                     ndx_after = [r for r in ndx_records if r["date"] > hibernation_exit]
                     days_since = len(ndx_after)
 
                     if days_since < COOLDOWN_DAYS:
                         tier = "tier2"
                         reason = (
-                            f"检测到休眠期间 VXN 退出（{hibernation_exit}，VXN≤30 连续 {TIER1_EXIT_VXN_DAYS} 天），"
+                            f"检测到休眠期间 VXN 退出（{hibernation_exit}，VXN≤25 连续 {TIER1_EXIT_VXN_DAYS} 天），"
                             f"至今 {days_since}/{COOLDOWN_DAYS} 个交易日，仍在冷静期内"
                         )
                         cooldown_state["last_tier1_exit_date"] = hibernation_exit
                         cooldown_state["in_cooldown"] = True
-                        logger.warning(
-                            "休眠退出检测：%s VXN 退出，至今 %d 个交易日 < %d 天冷静期 → 第二档（冷静期）",
-                            hibernation_exit, days_since, COOLDOWN_DAYS
-                        )
                     else:
                         tier = "tier1"
                         reason = (
@@ -663,30 +769,34 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
                             f"至今 {days_since} 个交易日 ≥ {COOLDOWN_DAYS} 天冷静期，正常再入第一档"
                         )
                         cooldown_state["last_tier1_exit_date"] = hibernation_exit
-                        logger.warning(
-                            "休眠退出检测：%s VXN 退出，至今 %d 个交易日 ≥ %d 天冷静期 → 第一档（正常再入）",
-                            hibernation_exit, days_since, COOLDOWN_DAYS
-                        )
                     _save_cooldown_state(cooldown_state)
                 else:
                     tier = "tier1"
-                    reason = f"维持第一档（退出条件未满足：回撤 {drawdown_abs}% > {TIER1_EXIT_DRAWDOWN}%，VXN≤30 连续 {vxn_below_30_days}/{TIER1_EXIT_VXN_DAYS} 天）"
+                    reason = (
+                        f"维持第一档（退出条件未满足：回撤 {drawdown_abs}% > {TIER1_EXIT_DRAWDOWN}%，"
+                        f"VXN≤25 连续 {vxn_below_25_exit_days}/{TIER1_EXIT_VXN_DAYS} 天）"
+                    )
 
         else:
-            # 当前不在第一档 → 检查是否应该进入第一档
+            # 当前不在第一档 → 检查进入条件
             if in_cooldown:
                 tier = "tier2"
-                reason = f"冷静期中（退出后 {trading_days_since_exit}/{COOLDOWN_DAYS} 天），忽略第一档进入条件"
-            elif trading_days_since_exit <= REENTRY_WINDOW_DAYS and cooldown_state["last_tier1_exit_date"]:
-                # 短期再入：门槛提高到 12%
+                reason = f"冷静期中（退出后 {trading_days_since_exit}/{COOLDOWN_DAYS} 天），禁止重新进入第一档"
+
+            elif _is_in_reentry_window(trading_days_since_exit, cooldown_state):
+                # 短期再入窗口：门槛提高到 21%
                 if drawdown_abs >= REENTRY_DRAWDOWN_HIGHER:
                     tier = "tier1"
                     reason = f"回撤 {drawdown_abs}% ≥ {REENTRY_DRAWDOWN_HIGHER}%（短期再入门槛），进入第一档"
                 else:
                     tier = "tier2"
-                    reason = f"回撤 {drawdown_abs}% < {REENTRY_DRAWDOWN_HIGHER}%（短期再入门槛），维持第二档"
+                    reason = (
+                        f"短期再入窗口中（退出后 {trading_days_since_exit} 天/{REENTRY_WINDOW_DAYS} 天窗口），"
+                        f"回撤 {drawdown_abs}% < {REENTRY_DRAWDOWN_HIGHER}%，维持第二档"
+                    )
+
             else:
-                # 正常进入条件：回撤 ≥ 10%
+                # 正常进入条件：回撤 ≥ 19%
                 if drawdown_abs >= TIER1_ENTRY_DRAWDOWN:
                     tier = "tier1"
                     reason = f"回撤 {drawdown_abs}% ≥ {TIER1_ENTRY_DRAWDOWN}%，进入第一档"
@@ -694,7 +804,7 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
                     tier = "tier2"
                     reason = f"回撤 {drawdown_abs}% < {TIER1_ENTRY_DRAWDOWN}%，维持第二档"
 
-    # ── 重新计算冷静期状态（休眠检测 / 推断逻辑可能已更新 last_tier1_exit_date）──
+    # ── 重新计算冷静期状态 ──
     if cooldown_state.get("last_tier1_exit_date"):
         exit_d = cooldown_state["last_tier1_exit_date"]
         days_after = [r for r in ndx_records if r["date"] > exit_d]
@@ -707,22 +817,34 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
     cooldown_state["last_updated"] = datetime.utcnow().isoformat()
     _save_cooldown_state(cooldown_state)
 
+    # 再入窗口信息
+    reentry_within_window = _is_in_reentry_window(trading_days_since_exit, cooldown_state)
+
     return {
         "tier": tier,
         "tier_label": {
             "tier1": "第一档｜极度恐慌",
             "tier2": "第二档｜正常市场",
-            "tier3": "第三档｜低波动",
+            "tier3": "第三档｜高估值低波动",
         }[tier],
         "reason": reason,
         "vxn": {
             "latest": latest_vxn,
             "date": latest_date,
-            "consecutive_below_30": vxn_below_30_days,
             "consecutive_below_25": vxn_below_25_days,
+            "consecutive_below_25_exit": vxn_below_25_exit_days,
             "consecutive_above_27": vxn_above_27_days,
         },
         "drawdown": {**dd, "symbol": NDX_SYMBOL, "source": _cache["ndx"].get("source", "NASDAQ")},
+        "forward_pe": {
+            "current_pe": forward_pe_data.get("current_forward_pe"),
+            "current_pe_date": forward_pe_data.get("current_forward_pe_date"),
+            "current_pe_source": forward_pe_data.get("current_forward_pe_source"),
+            "percentile_10y": forward_pe_data.get("percentile_10y"),
+            "data_available": forward_pe_data.get("data_available", False),
+            "error": forward_pe_data.get("error"),
+            "history_years": forward_pe_data.get("history_years", 0),
+        },
         "cooldown": {
             "in_cooldown": in_cooldown,
             "trading_days_since_exit": trading_days_since_exit,
@@ -730,13 +852,59 @@ def _determine_tier(vxn_records: list[dict], ndx_records: list[dict]) -> dict:
             "last_tier1_exit_date": cooldown_state["last_tier1_exit_date"],
         },
         "reentry": {
-            "within_window": trading_days_since_exit <= REENTRY_WINDOW_DAYS,
+            "within_window": reentry_within_window,
             "window_days": REENTRY_WINDOW_DAYS,
             "normal_threshold": TIER1_ENTRY_DRAWDOWN,
-            "elevated_threshold": REENTRY_DRAWDOWN_HIGHER if trading_days_since_exit <= REENTRY_WINDOW_DAYS else None,
+            "elevated_threshold": REENTRY_DRAWDOWN_HIGHER if reentry_within_window else None,
         },
-        "rules_version": "4.2.0",
+        "rules_version": "5.0.0",
     }
+
+
+def _check_tier3_entry(
+    vxn_records: list[dict],
+    drawdown_abs: float,
+    pe_percentile: float | None,
+    pe_available: bool,
+    forward_pe_data: dict,
+) -> bool:
+    """
+    检查第三档进入条件（三个条件必须同时满足）。
+    
+    条件 A: VXN < 25 连续 3 天
+    条件 B: 回撤 ≤ 3%
+    条件 C: Forward PE 分位数 > 80%
+    """
+    # 条件 A: VXN < 25 连续 3 天
+    vxn_below_25 = _count_consecutive_below(vxn_records, TIER3_ENTRY_VXN)
+    if vxn_below_25 < TIER3_ENTRY_DAYS:
+        return False
+
+    # 条件 B: 回撤 ≤ 3%
+    if drawdown_abs > TIER3_ENTRY_DRAWDOWN:
+        return False
+
+    # 条件 C: PE 分位数 > 80%
+    # 安全规则：PE 数据不可用时，条件 C 视为不满足
+    if not pe_available or pe_percentile is None:
+        return False
+
+    if pe_percentile <= TIER3_ENTRY_PE_PERCENTILE:
+        return False
+
+    return True
+
+
+def _is_in_reentry_window(trading_days_since_exit: int, cooldown_state: dict) -> bool:
+    """
+    判断是否处于短期再入窗口。
+    
+    短期再入窗口 = 冷静期结束后（≥ 5 天）到 冷静期结束后 20 天内。
+    即：5 ≤ trading_days_since_exit < 5 + 20
+    """
+    if not cooldown_state.get("last_tier1_exit_date"):
+        return False
+    return COOLDOWN_DAYS <= trading_days_since_exit < (COOLDOWN_DAYS + REENTRY_WINDOW_DAYS)
 
 
 # ---------------------------------------------------------------------------
@@ -748,7 +916,7 @@ async def health():
     return {
         "status": "ok",
         "service": "NasdaqDCA VXN + Tier Proxy",
-        "version": "4.2.0",
+        "version": "5.0.0",
         "timestamp": datetime.utcnow().isoformat(),
     }
 
@@ -812,10 +980,7 @@ async def vxn_range(
 
 @app.get("/vxn/drawdown")
 async def vxn_drawdown():
-    """
-    获取 NDX 当前回撤数据。
-    返回滚动 52 周最高点、当前价格、回撤百分比。
-    """
+    """获取 NDX 当前回撤数据。"""
     ndx = _get_ndx()
     dd = _calculate_drawdown(ndx)
     return {
@@ -826,12 +991,20 @@ async def vxn_drawdown():
     }
 
 
+@app.get("/vxn/forward-pe")
+async def vxn_forward_pe():
+    """获取最新 Nasdaq-100 Forward PE 及 10 年历史估值分位数。"""
+    data = _get_forward_pe()
+    return {
+        "symbol": NDX_SYMBOL,
+        **data,
+        "cached_at": _cache["forward_pe"]["ts"].isoformat() if _cache["forward_pe"]["ts"] else None,
+    }
+
+
 @app.get("/vxn/tier")
 async def vxn_tier():
-    """
-    获取当前定投档位判断结果。
-    返回档位、标签、判断依据、VXN 状态、回撤数据、冷静期状态。
-    """
+    """获取当前定投档位判断结果（v5.0 规则）。"""
     vxn = _get_vxn()
     ndx = _get_ndx()
     result = _determine_tier(vxn, ndx)
